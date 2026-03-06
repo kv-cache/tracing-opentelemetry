@@ -1104,14 +1104,24 @@ where
         let Some(span) = ctx.span(id) else {
             return;
         };
-        let mut extensions = span.extensions_mut();
 
         if self.context_activation {
-            if let Some(otel_data) = extensions.get_mut::<OtelData>() {
-                self.with_started_cx(otel_data, &|cx| {
-                    let guard = cx.clone().attach();
-                    GUARD_STACK.with(|stack| stack.borrow_mut().push(id.clone(), guard));
-                });
+            // Extract the OTel context while holding the extensions write lock,
+            // then drop the lock BEFORE calling attach(). This prevents a
+            // self-deadlock: attach() may emit tracing events (e.g. otel_warn!
+            // on context stack overflow), which would re-enter the subscriber
+            // and try to acquire extensions_mut() on the same span. Since
+            // std::sync::RwLock is not re-entrant, that would deadlock.
+            let cx_to_attach = {
+                let mut extensions = span.extensions_mut();
+                extensions
+                    .get_mut::<OtelData>()
+                    .map(|otel_data| self.with_started_cx(otel_data, &|cx| cx.clone()))
+            };
+            // Lock is dropped — safe to call attach() now.
+            if let Some(cx) = cx_to_attach {
+                let guard = cx.attach();
+                GUARD_STACK.with(|stack| stack.borrow_mut().push(id.clone(), guard));
             }
 
             if !self.tracked_inactivity {
@@ -1119,6 +1129,7 @@ where
             }
         }
 
+        let mut extensions = span.extensions_mut();
         if let Some(timings) = extensions.get_mut::<Timings>() {
             if timings.entered_count == 0 {
                 let now = Instant::now();

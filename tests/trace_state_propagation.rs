@@ -14,6 +14,57 @@ use tracing::Subscriber;
 use tracing_opentelemetry::{layer, OpenTelemetrySpanExt};
 use tracing_subscriber::prelude::*;
 
+/// Regression test: `on_enter` must not hold span extensions write lock
+/// across `Context::attach()`.
+///
+/// When `context_activation` is enabled, `on_enter` acquires
+/// `extensions_mut()` (write lock) then calls `Context::attach()`. If
+/// `attach()` emits a tracing event (e.g. `otel_warn!` on context stack
+/// overflow), the OpenTelemetry layer's `on_event` tries to acquire
+/// `extensions_mut()` on the same span. `std::sync::RwLock` is not
+/// re-entrant, so the thread deadlocks against itself.
+#[test]
+fn on_enter_does_not_deadlock_on_context_overflow() {
+    let (_tracer, _provider, _exporter, subscriber) = test_tracer();
+
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed2 = completed.clone();
+
+    // Run on a dedicated thread so a deadlock doesn't hang the test runner.
+    // The context stack is thread-local, so we must fill it and enter the
+    // span on the same thread.
+    let handle = std::thread::spawn(move || {
+        // Pre-fill the thread-local OTel context stack to capacity
+        // (u16::MAX - 1 = 65534 entries). The next attach() will overflow
+        // and emit otel_warn! -> tracing::warn!().
+        let mut guards = Vec::with_capacity(65_534);
+        for _ in 0..65_534 {
+            guards.push(Context::current().attach());
+        }
+
+        // Enter a span. With context_activation on (the default), on_enter
+        // calls Context::attach() which overflows -> otel_warn!.
+        // Before the fix: deadlock. After the fix: completes normally.
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::info_span!("overflow_test").entered();
+        });
+        completed2.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(guards);
+    });
+
+    let timeout = std::time::Duration::from_secs(5);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = handle.join(); let _ = tx.send(()); });
+    let finished = rx.recv_timeout(timeout).is_ok();
+    let _ = finished;
+    assert!(
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        "Deadlock: on_enter did not complete within {timeout:?}. \
+         The OTel layer holds extensions_mut() across Context::attach(), \
+         causing a self-deadlock when otel_warn! re-enters the subscriber.",
+    );
+}
+
 #[test]
 fn trace_with_active_otel_context() {
     let (cx, subscriber, exporter, provider) = build_sampled_context();
