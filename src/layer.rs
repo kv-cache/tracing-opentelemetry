@@ -1226,12 +1226,16 @@ where
     }
 
     fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
+        if !self.context_activation && !self.tracked_inactivity {
+            return;
+        }
+
         let span = ctx.span(id).expect("Span not found, this is a bug");
         let mut extensions = span.extensions_mut();
 
-        if let Some(otel_data) = extensions.get_mut::<OtelData>() {
-            otel_data.end_time = Some(crate::time::now());
-            if self.context_activation {
+        if self.context_activation {
+            if let Some(otel_data) = extensions.get_mut::<OtelData>() {
+                otel_data.end_time = Some(crate::time::now());
                 GUARD_STACK.with(|stack| stack.borrow_mut().pop(id));
             }
         }
